@@ -168,6 +168,20 @@ seguinte, por isso o erro perpetua-se.
 Um produto com `price_is_custom = true` na base de dados não é esmagado pelo sync
 (trigger `preserve_custom_price`). Ver [Base de dados](/database).
 
+<Warning>
+O esimcard só marca um plano ilimitado com `data_quantity = -1`. O sync antigo
+também tratava `data_quantity >= 100` como ilimitado, por isso os planos de **100GB**
+ficavam com `unlimited = true` e `data_amount_mb = 999999`. O site mostrava-os como
+"Ilimitado 30 dias, 1GB/dia", ao lado do ilimitado verdadeiro e por mais do dobro do
+preço. Nos pacotes DATA-VOICE-SMS, `voice_quantity = -1` quer dizer voz ilimitada,
+não dados ilimitados. As duas regras usam agora só `data_quantity < 0`.
+
+A 12/11/2026, os dados de produção foram corrigidos à mão: `unlimited` passou a
+ser calculado a partir de `data_amount_mb`, e os planos com `999999` voltaram aos GB
+do nome. Os valores antigos estão na tabela `esim_products_unl_backup_20261112`.
+
+</Warning>
+
 ## Auth
 
 Rotas (exceto `PUBLIC_PATHS`) exigem `Authorization: Bearer <INTERNAL_API_SECRET>`.

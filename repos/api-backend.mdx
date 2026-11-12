@@ -172,6 +172,14 @@ PaymentIntent trata os dois casos como "Ilimitado" — dividir por 1024 às cega
 **"Switzerland - -1.0GB - 1 dias"** no extrato bancário do cliente.
 </Note>
 
+<Warning>
+O `/konecta/list_esims` junta planos "equivalentes" (mesmo país, dados e validade) e
+fica só com o mais barato. Um valor de `data_amount_mb` negativo também conta como
+ilimitado. A chave separa **Unlimited** de **Unlimited Plus**, pelo nome do pacote.
+Sem essa separação, o Plus (2GB/dia) caía como duplicado do Standard (1GB/dia), que
+é mais barato, e nunca aparecia no site.
+</Warning>
+
 ## Uma falha de pagamento tem de deixar rasto
 
 Nos webhooks `payment.failed` e `payment.cancelled`, a encomenda guarda também o

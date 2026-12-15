@@ -30,7 +30,7 @@ preciso (o esimcard e o CMLink cotam em dólares) e passou para
 
 | Binding | Para quê |
 | --- | --- |
-| `CACHE_KV` | token do esimcard e taxa de câmbio (`fx_usd_eur`, TTL 12h) |
+| `CACHE_KV` | taxa de câmbio (`fx_usd_eur`, TTL 12h) e cache de uso dos eSIMs (`usage:<id>`, 5 min) |
 | `CMLINK_SESSION` · `CMLINK_PRICES` · `CMLINK_ORDERS` | sessão, preços e encomendas do CMLink |
 | `BROWSER` | Cloudflare Browser Rendering — login automático no CMLink |
 
@@ -54,7 +54,7 @@ preciso (o esimcard e o CMLink cotam em dólares) e passou para
 | `GET` | `/api/v1/prices/compare` | comparação de preços |
 | `GET` | `/api/v1/prices/compare-providers` | esimcard vs CMLink para um país, tudo convertido para EUR |
 | `POST` | `/api/v1/prices/sync` | sincroniza preços |
-| `POST` | `/api/v1/sync-products` | sincroniza o catálogo (requer `SYNC_SECRET`) |
+| `POST` | `/api/v1/sync-products` | sincroniza o catálogo (requer `SYNC_SECRET`). `?dry_run=1` só conta, não escreve |
 | `POST` | `/api/v1/device/check-compatibility` | verifica compatibilidade de dispositivo |
 | `POST` | `/api/v1/track` | tracking de visitantes |
 | `POST` | `/webhooks/:provider` | webhook do provider |
@@ -153,6 +153,116 @@ parecer acabado de ativar — e é essa data que a regra de validade usa na pass
 seguinte, por isso o erro perpetua-se.
 </Warning>
 
+## esimcard: autenticação, sandbox e rate limits
+
+Estas regras estão em vigor desde dezembro de 2026. A referência é a
+[documentação da API](https://documenter.getpostman.com/view/23785463/2s9YCBu9tg).
+
+### Autenticação só por token
+
+A esimcard desligou o login antigo a **5/12/2026**: tanto o `POST /login`
+(email/password) como os tokens emitidos por ele. O único método que funciona é o
+token gerado no portal, em **API Token**, guardado no secret `ESIMCARD_TOKEN`.
+
+O worker já não tem fallback de login. Sem `ESIMCARD_TOKEN`, o `/esim/generate` não
+compra nada (em produção devolve `503 ESIM_NOT_GENERATED`). Um token inválido dá o
+erro `esimcard 401: ESIMCARD_TOKEN inválido ou expirado`. Para corrigir, gera um
+token novo no portal e corre `wrangler secret put ESIMCARD_TOKEN`.
+
+### Sandbox
+
+A variável `ESIMCARD_BASE_URL` escolhe a API. Vazia, aponta para produção
+(`portal.esimcard.com`). O ambiente `development` aponta para
+`https://sandbox.esimcard.com/api/developer/reseller`, onde as compras não custam
+dinheiro.
+
+<Warning>
+A sandbox precisa do **seu próprio token**, gerado no portal da sandbox. O token de
+produção dá 401 lá, e as credenciais de exemplo da documentação
+(`sandbox@sandbox.com`) também não funcionam.
+
+O worker de dev partilha a base de dados de produção. Por isso o
+`/sync-products` devolve **409** quando a API não é a de produção: senão, o
+catálogo da sandbox seria escrito por cima do real. Os eSIMs comprados em dev
+ficam na tabela `esims` de produção, com ICCIDs da sandbox.
+</Warning>
+
+### Rate limits
+
+A esimcard aplica limites por conta e devolve **HTTP 429** quando os ultrapassas:
+
+| Endpoint | Limite por minuto |
+| --- | --- |
+| `GET /packages`, `/package/detail/{id}`, `/my-esims` e a maioria dos GET | 60 |
+| `/packages/groups` + `/packages/group/{slug}` | 60, partilhado |
+| `/packages/country`, `/continent`, `/global` | 60, partilhado |
+| `GET /balance`, `/pricing` | 10 |
+| `GET /my-esims/{id}` | 10 por eSIM |
+
+O `esimcardFetch` trata o 429 sozinho. Espera o tempo do `Retry-After` (10s por
+omissão, 30s no máximo) e tenta até mais três vezes. Isto é seguro mesmo no
+`POST /package/purchase`, porque um 429 quer dizer que o pedido não foi processado.
+Os outros erros (5xx, rede) **nunca** são repetidos, porque a compra pode ter
+passado. Qualquer resposta que não seja 2xx lança um erro, em vez de ser devolvida
+como se fossem dados.
+
+O cron de estados faz até 120 pedidos por passagem (60 eSIMs × 2). Isto choca com o
+limite de 60/min, por isso uma passagem com muitos eSIMs fica mais lenta: espera
+pelos 429.
+
+### Sync do catálogo
+
+O `POST /api/v1/sync-products` lê o catálogo inteiro de
+`GET /packages/group/{slug}?page=N`: 100 pacotes por página, os dois tipos
+(DATA-ONLY e DATA-VOICE-SMS), com preço, países e cobertura de rede em cada pacote.
+O slug vem de `ESIMCARD_PACKAGE_GROUP`, e por omissão é `default`. São cerca de 51
+pedidos, feitos em série.
+
+- **Um país** → `country` e `country_code` desse país.
+- **Regional/global** → `country` = nome do pacote e `country_code` vazio, a mesma
+  convenção que os DATA-VOICE-SMS já seguiam. O site e a app não os mostram na
+  página de um país.
+- `unlimited` vem do campo `unlimited` do pacote. Também conta o sentinela
+  `data_quantity = -1`.
+- Um pacote sem preço válido é saltado (`skipped`), nunca gravado com custo 0/NaN.
+- O sync é tudo ou nada: se uma página falhar, não escreve nada.
+
+Os pacotes ativos que já não vêm no catálogo passam a `is_active = false`. **Nunca são
+apagados**, porque há encomendas antigas a apontar para eles. Isto só acontece se o
+sync tiver corrido sem erros e tiver recebido pelo menos 1000 pacotes. Assim, uma
+resposta vazia ou parcial não desliga o catálogo.
+
+<Warning>
+**Corre sempre primeiro com `?dry_run=1`.** A resposta traz `received`,
+`would_upsert` e `would_deactivate`, e não escreve nada. Se o slug do grupo estiver
+errado (por exemplo, um grupo especial com só parte do catálogo, mas com mais de
+1000 pacotes), o sync real desativa tudo o resto. Para ver os grupos da conta:
+`curl -H "Authorization: Bearer $ESIMCARD_TOKEN" https://portal.esimcard.com/api/developer/reseller/packages/groups`.
+</Warning>
+
+O sync antigo pedia `/packages/country/{id}` e `/package/detail/{id}` para cada um
+dos ~210 países, de seguida. Eram mais de 400 pedidos num minuto. Com os rate limits,
+a maior parte falhava em silêncio, e por isso só 43 produtos tinham dados de rede.
+Além disso, o `/packages/country/{id}` já não devolve `price`, e o `package_type`
+passou de query (`?package_type=`) para o caminho (`/{id}/{package_type}`).
+
+### Revisão de preços de 14/12/2026
+
+A esimcard reviu o catálogo: 2289 descidas, 686 subidas, 1578 planos novos e 2030
+descontinuados. Os planos com preço novo **mudaram de ID** (`package_type_id`).
+
+Antes do primeiro sync depois desta revisão, só cerca de 10% dos
+`provider_package_id` ativos ainda existiam (amostra de 40 em 15/12/2026). Os
+outros apontavam para pacotes que já não existem, e comprá-los falha no provider. A
+encomenda fica então `paid` à espera.
+
+- Uma encomenda `paid` criada antes do sync **não se corrige sozinha**. O
+  fulfillment usa o `provider_package_id` do produto da encomenda, que continua a
+  ser o ID morto. Tens de a remapear ou reembolsar à mão.
+- Os preços manuais (`price_is_custom`) ficam nos IDs antigos. Os produtos novos
+  nascem com o preço calculado, por isso tens de voltar a aplicar esses preços no
+  admin.
+
 ## Preços
 
 `src/pricing.ts` tem as duas funções que decidem o preço final:
@@ -174,7 +284,8 @@ também tratava `data_quantity >= 100` como ilimitado, por isso os planos de **1
 ficavam com `unlimited = true` e `data_amount_mb = 999999`. O site mostrava-os como
 "Ilimitado 30 dias, 1GB/dia", ao lado do ilimitado verdadeiro e por mais do dobro do
 preço. Nos pacotes DATA-VOICE-SMS, `voice_quantity = -1` quer dizer voz ilimitada,
-não dados ilimitados. As duas regras usam agora só `data_quantity < 0`.
+não dados ilimitados. Desde 12/2026 o sync usa o campo `unlimited` do pacote, ou o
+sentinela `data_quantity < 0`, e nunca o tamanho.
 
 A 12/11/2026, os dados de produção foram corrigidos à mão: `unlimited` passou a
 ser calculado a partir de `data_amount_mb`, e os planos com `999999` voltaram aos GB

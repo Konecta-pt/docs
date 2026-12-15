@@ -187,6 +187,19 @@ A sandbox foi testada a 15/12/2026. Funcionam com o formato atual do worker:
 `/{id}/{package_type}` e `?package_type=`. A sandbox anuncia um limite de 500/min
 (`X-RateLimit-Limit`), não o de produção.
 
+<Warning>
+Adiciona o token da sandbox como **secret** (`wrangler secret put ESIMCARD_TOKEN --env development`,
+ou tipo **Secret** no dashboard), nunca como variável de **Text**. Cada deploy do
+`deploy-dev.yml` substitui as variáveis de texto pelas do `wrangler.toml`, e o token
+desaparece sem aviso. Foi o que aconteceu a 15/12/2026.
+</Warning>
+
+Desde 15/12/2026, o `konecta-esims-dev` tem só dois secrets: `ESIMCARD_TOKEN` (da
+sandbox) e um `INTERNAL_API_SECRET` próprio de dev. Não tem `SUPABASE_*`. As rotas
+que só falam com a esimcard funcionam (`/balance`, `/packages*`, `/esims`,
+`/esim/:id/details`, `/esim/:id/usage`). O `/esim/generate` falha antes de comprar,
+porque precisa da base de dados.
+
 Os dados de catálogo da sandbox são **falsos** e não servem para testar o sync:
 `data_quantity` vem como `"GB"` e `package_validity` como `"Days"`. O endpoint de
 grupo ignora o slug e o `per_page`, e devolve sempre 2 pacotes por página.

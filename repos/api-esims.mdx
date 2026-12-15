@@ -181,6 +181,16 @@ A sandbox precisa do **seu próprio token**, gerado no portal da sandbox. O toke
 produção dá 401 lá, e as credenciais de exemplo da documentação
 (`sandbox@sandbox.com`) também não funcionam.
 
+A sandbox foi testada a 15/12/2026. Funcionam com o formato atual do worker:
+`/balance`, a compra (`POST /package/purchase`, devolve ICCID e LPA em `sim`),
+`/my-esims/{id}` e `/my-sim/{id}/usage`. As rotas por país aceitam as duas formas,
+`/{id}/{package_type}` e `?package_type=`. A sandbox anuncia um limite de 500/min
+(`X-RateLimit-Limit`), não o de produção.
+
+Os dados de catálogo da sandbox são **falsos** e não servem para testar o sync:
+`data_quantity` vem como `"GB"` e `package_validity` como `"Days"`. O endpoint de
+grupo ignora o slug e o `per_page`, e devolve sempre 2 pacotes por página.
+
 O worker de dev partilha a base de dados de produção. Por isso o
 `/sync-products` devolve **409** quando a API não é a de produção: senão, o
 catálogo da sandbox seria escrito por cima do real. Os eSIMs comprados em dev
@@ -215,8 +225,10 @@ pelos 429.
 O `POST /api/v1/sync-products` lê o catálogo inteiro de
 `GET /packages/group/{slug}?page=N`: 100 pacotes por página, os dois tipos
 (DATA-ONLY e DATA-VOICE-SMS), com preço, países e cobertura de rede em cada pacote.
-O slug vem de `ESIMCARD_PACKAGE_GROUP`, e por omissão é `default`. São cerca de 51
-pedidos, feitos em série.
+O slug vem de `ESIMCARD_PACKAGE_GROUP`, e por omissão é `default`. O sync pede
+`per_page=100`, o que dá cerca de 51 pedidos, feitos em série. Se a primeira página
+anunciar mais de 150 páginas, o sync aborta logo, para não martelar o limite de
+60/min.
 
 - **Um país** → `country` e `country_code` desse país.
 - **Regional/global** → `country` = nome do pacote e `country_code` vazio, a mesma
@@ -224,7 +236,8 @@ pedidos, feitos em série.
   página de um país.
 - `unlimited` vem do campo `unlimited` do pacote. Também conta o sentinela
   `data_quantity = -1`.
-- Um pacote sem preço válido é saltado (`skipped`), nunca gravado com custo 0/NaN.
+- Um pacote sem preço, dados ou validade numéricos é saltado (`skipped`), nunca
+  gravado com custo 0/NaN.
 - O sync é tudo ou nada: se uma página falhar, não escreve nada.
 
 Os pacotes ativos que já não vêm no catálogo passam a `is_active = false`. **Nunca são
